@@ -107,11 +107,76 @@ def test_ingest():
     print('in-place rewrite of a recent row OK')
 
 
+def _make_shard(name, items):
+    m = sqlite3.connect(STORE + '/message/' + name)
+    m.executescript('create table Name2Id(rowid integer primary key, user_name text);'
+                    f'insert into Name2Id values (10, "{CHAT}"), (11, "wxid_friend1");'
+                    f'create table {T}(local_id integer primary key, server_id int, local_type int, real_sender_id int, '
+                    'create_time int, message_content blob, packed_info_data blob);')
+    m.executemany(f'insert into {T} values (?,?,?,?,?,?,null)', items)
+    m.commit(); m.close()
+
+
+def test_multi_shard():
+    K = FakeKeys()
+    # Simulate a pre-shard upgrade: chat_shards is empty, and message_1.db row lid=5 was already stored under raw local_id=5.
+    c = ctx.db()
+    c.execute('delete from chat_shards')
+    c.execute('insert into msgs(chat, local_id, server_id, ts, type, sender, text, res, backfill) values(?,?,?,?,1,?,?,null,0)',
+              (CHAT, 5, 205, NOW - 50, '朋友', 'pre-existing shard1'))
+    c.execute('update chats set last_local=5 where chat=?', (CHAT,))
+    c.commit(); c.close()
+
+    # message_1.db has colliding local_ids 1..2 (historical) plus lid=5 (already in brief.db under raw local_id=5)
+    _make_shard('message_1.db', [
+        (1, 201, 1, 11, NOW - 5000, 'wxid_friend1:\nshard1-old-1'),
+        (2, 202, 1, 11, NOW - 4000, 'wxid_friend1:\nshard1-old-2'),
+        (5, 205, 1, 11, NOW - 50, 'wxid_friend1:\npre-existing shard1'),
+    ])
+    # message_2.db has colliding local_id=1 with a brand-new message (ts > prev_global_ts)
+    _make_shard('message_2.db', [
+        (1, 301, 1, 11, NOW + 10, 'wxid_friend1:\nshard2-new-1'),
+    ])
+    # message_10.db verifies numeric shard ordering (10 > 2)
+    _make_shard('message_10.db', [
+        (1, 1001, 1, 11, NOW + 20, 'wxid_friend1:\nshard10-new-1'),
+    ])
+
+    n = wechat.ingest(K)
+    assert n == 4, f'expected 4 newly inserted rows (no duplicates), got {n}'
+
+    c = ctx.db()
+    all_rows = list(c.execute('select local_id, server_id, text, backfill from msgs where chat=? order by id', (CHAT,)))
+    sids = [r['server_id'] for r in all_rows]
+    assert len(sids) == len(set(sids)), f'duplicate server_ids after upgrade: {sids}'
+    by_sid = {r['server_id']: (r['local_id'], r['text'], r['backfill']) for r in all_rows}
+    # Historical rows from message_1.db are marked backfill=1 so after_id is not flooded
+    assert by_sid[201] == ((1 << 32) | 1, 'shard1-old-1', 1), by_sid[201]
+    assert by_sid[202] == ((1 << 32) | 2, 'shard1-old-2', 1), by_sid[202]
+    # Pre-existing shard1 row lid=5 was re-keyed in place (not duplicated)
+    assert by_sid[205] == ((1 << 32) | 5, 'pre-existing shard1', 0), by_sid[205]
+    # New rows from message_2.db and message_10.db have backfill=0
+    assert by_sid[301] == ((2 << 32) | 1, 'shard2-new-1', 0), by_sid[301]
+    assert by_sid[1001] == ((10 << 32) | 1, 'shard10-new-1', 0), by_sid[1001]
+    c.close()
+
+    # Subsequent message_0.db row lid=5 must NOT be skipped even though chats.last_local was 5 before upgrade
+    m = sqlite3.connect(STORE + '/message/message_0.db')
+    m.execute(f'insert into {T} values (5, 105, 1, 11, ?, ?, null)', (NOW + 30, 'wxid_friend1:\nshard0-lid5'))
+    m.commit(); m.close()
+    assert wechat.ingest(K) == 1
+    assert rows()[5][0] == 'shard0-lid5'
+    # Re-ingesting with no changes inserts nothing
+    assert wechat.ingest(K) == 0
+    print('multi-shard + upgrade dedupe + backfill OK')
+
+
 if __name__ == '__main__':
     try:
         setup()
         test_render_74()
         test_ingest()
+        test_multi_shard()
         print('ALL INGEST CHECKS PASSED')
     finally:
         shutil.rmtree(TMP, ignore_errors=True)

@@ -51,6 +51,7 @@ def init_store():
     create index if not exists msgs_ts on msgs(ts);
     create index if not exists msgs_chat on msgs(chat, ts);
     create table if not exists chats(chat text primary key, name text, last_local int default 0);
+    create table if not exists chat_shards(chat text, shard int, last_local int default 0, primary key(chat, shard));
     create table if not exists kv(k text primary key, v text);
     create table if not exists drafts(id integer primary key autoincrement, chat text not null,
         body text not null, note text, created int, hidden int default 0);
